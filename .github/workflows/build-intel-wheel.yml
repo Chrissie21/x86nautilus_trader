@@ -1,8 +1,18 @@
 name: Build Intel macOS wheel
-run-name: Build v2.0.0rc10 for Intel macOS (Python 3.13)
+run-name: Build v2.0.0rc11 for Intel macOS (Python 3.13)
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified wheel as a fork prerelease
+        type: boolean
+        default: false
+
+env:
+  VERSION: 2.0.0rc11
+  SOURCE_COMMIT: 94490f6e9c61db83253c19a082f45c4ab1079772
+  ARTIFACT_NAME: nautilus-trader-2.0.0rc11-macos-intel-cp313
 
 permissions:
   contents: read
@@ -29,7 +39,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: nautechsystems/nautilus_trader
-          ref: v2.0.0rc10
+          ref: ${{ env.SOURCE_COMMIT }}
           persist-credentials: false
 
       - name: Set up Intel Python
@@ -44,11 +54,15 @@ jobs:
           rustup toolchain install "$toolchain" --profile minimal
           rustup show active-toolchain
 
+      - name: Read upstream uv version
+        id: uv-version
+        run: printf 'version=%s\n' "$(bash scripts/uv-version.sh)" >> "$GITHUB_OUTPUT"
+
       - name: Set up uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
-          version-file: python/pyproject.toml
+          version: ${{ steps.uv-version.outputs.version }}
 
       - name: Build wheel
         working-directory: python
@@ -65,12 +79,12 @@ jobs:
           python -m pip download --pre --no-index --find-links dist --no-deps \
             --only-binary=:all: --platform macosx_13_0_x86_64 \
             --python-version 3.13 --implementation cp \
-            --dest "$RUNNER_TEMP/ventura" "nautilus-trader==2.0.0rc10"
+            --dest "$RUNNER_TEMP/ventura" "nautilus-trader==$VERSION"
           python -m venv "$RUNNER_TEMP/nautilus-smoke"
           smoke_python="$RUNNER_TEMP/nautilus-smoke/bin/python"
           "$smoke_python" -m pip install dist/*.whl
           cd "$RUNNER_TEMP"
-          "$smoke_python" -c 'import nautilus_trader; from nautilus_trader.backtest import BacktestEngine; print(nautilus_trader.__version__)'
+          "$smoke_python" -c 'import os, nautilus_trader; from nautilus_trader.backtest import BacktestEngine; assert nautilus_trader.__version__ == os.environ["VERSION"]; print(nautilus_trader.__version__, BacktestEngine)'
 
       - name: Generate wheel checksum
         working-directory: dist
@@ -79,9 +93,73 @@ jobs:
       - name: Upload wheel
         uses: actions/upload-artifact@v4
         with:
-          name: nautilus-trader-2.0.0rc10-macos-intel-cp313
+          name: ${{ env.ARTIFACT_NAME }}
           path: |
             dist/*.whl
             dist/SHA256SUMS
           retention-days: 90
           if-no-files-found: error
+
+  publish:
+    if: inputs.publish && github.repository == 'Chrissie21/nautilus_trader'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: dist
+
+      - name: Publish fork prerelease
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}-macos-intel"
+          wheel="nautilus_trader-${VERSION}-cp313-cp313-macosx_13_0_x86_64.whl"
+          test -f "$wheel"
+          sha256sum --check SHA256SUMS
+          unzip -tq "$wheel"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists."
+            exit 1
+          fi
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Intel macOS wheel for NautilusTrader $VERSION. Requires CPython 3.13 and macOS 13 or newer.
+
+          - Upstream release and corresponding source: https://github.com/nautechsystems/nautilus_trader/releases/tag/v$VERSION
+          - Source commit: $SOURCE_COMMIT
+          - Build and verification: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          GitHub Actions verified the Intel macOS 13 wheel tag, installation into a clean environment, and import of NautilusTrader and BacktestEngine.
+
+          Download both assets into the same directory and run:
+
+          ~~~bash
+          shasum -a 256 -c SHA256SUMS
+          python3.13 -m pip install ./$wheel
+          ~~~
+          EOF
+
+          gh release create "$tag" "$wheel" SHA256SUMS --draft --prerelease \
+            --target "$SOURCE_COMMIT" --title "NautilusTrader $VERSION — Intel Mac" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+
+          release="$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+            jq -ce --arg tag "$tag" '.[][] | select(.tag_name == $tag and .draft)')"
+          for asset in "$wheel" SHA256SUMS; do
+            digest="$(sha256sum "$asset" | cut -d ' ' -f 1)"
+            jq -e --arg name "$asset" --arg digest "sha256:$digest" \
+              '.draft and any(.assets[]; .name == $name and .digest == $digest)' \
+              <<< "$release" > /dev/null
+          done
+
+          release_id="$(jq -er '.id' <<< "$release")"
+          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -F draft=false --jq .html_url
